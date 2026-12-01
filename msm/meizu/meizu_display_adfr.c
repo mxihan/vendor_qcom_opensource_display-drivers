@@ -41,6 +41,7 @@ struct meizu_display_adfr {
 	struct meizu_dynamic_te_filter dynamic_filter;
 	ktime_t last_te_timestamp;
 	atomic_t supported;
+	atomic_t enabled;
 	atomic_t min_fps;
 	atomic_t last_min_fps;
 	atomic_t last_refresh_rate;
@@ -77,9 +78,14 @@ static bool meizu_adfr_panel_supported(const struct dsi_panel *panel)
 	return panel && panel->name && !strcmp(panel->name, MEIZU_PANEL_NAME);
 }
 
-bool meizu_display_adfr_is_supported(void)
+static bool meizu_adfr_hw_supported(void)
 {
 	return atomic_read(&meizu_adfr.supported) != 0;
+}
+
+bool meizu_display_adfr_is_supported(void)
+{
+	return meizu_adfr_hw_supported() && atomic_read(&meizu_adfr.enabled) != 0;
 }
 
 static int meizu_adfr_patch_min_fps(struct dsi_panel_cmd_set *set, u32 min_fps)
@@ -128,19 +134,21 @@ static int meizu_adfr_send_min_fps_locked(struct dsi_panel *panel, u32 min_fps)
 	return rc;
 }
 
-static int meizu_adfr_update_min_fps(u32 min_fps)
+static int meizu_adfr_update_min_fps_internal(u32 min_fps, bool force)
 {
 	struct dsi_display *display = READ_ONCE(meizu_adfr.display);
 	struct dsi_panel *panel;
 	bool clocks_enabled = false;
 	int rc = 0;
 
-	if (!meizu_display_adfr_is_supported() || !display || !display->panel)
+	if (!meizu_adfr_hw_supported() ||
+	    (!force && !meizu_display_adfr_is_supported()) ||
+	    !display || !display->panel)
 		return -ENODEV;
 
 	if (!meizu_adfr_min_fps_valid(min_fps))
 		return -EINVAL;
-	if (atomic_read(&meizu_adfr.min_fps) == min_fps)
+	if (!force && atomic_read(&meizu_adfr.min_fps) == min_fps)
 		return 0;
 
 	panel = display->panel;
@@ -157,7 +165,11 @@ static int meizu_adfr_update_min_fps(u32 min_fps)
 	}
 
 	mutex_lock(&panel->panel_lock);
-	if (dsi_panel_initialized(panel))
+	if (!force && !meizu_display_adfr_is_supported())
+		rc = -ENODEV;
+	else if (atomic_read(&meizu_adfr.min_fps) == min_fps)
+		rc = 0;
+	else if (dsi_panel_initialized(panel))
 		rc = meizu_adfr_send_min_fps_locked(panel, min_fps);
 	else
 		rc = -EBUSY;
@@ -172,20 +184,35 @@ unlock_display:
 	return rc;
 }
 
+static int meizu_adfr_update_min_fps(u32 min_fps)
+{
+	return meizu_adfr_update_min_fps_internal(min_fps, false);
+}
+
 static void meizu_adfr_status_switch(bool enable)
 {
 	u32 min_fps;
 
+	if (!meizu_adfr_hw_supported())
+		return;
+
 	if (!enable) {
-		meizu_adfr_update_min_fps(0);
+		atomic_set(&meizu_adfr.enabled, 0);
+		hrtimer_cancel(&meizu_adfr.drop_timer);
+		atomic_set(&meizu_adfr.timer_active, 0);
+		atomic_set(&meizu_adfr.backlight_min_fps, 0);
+		kthread_flush_worker(&meizu_adfr.worker);
+		meizu_adfr_update_min_fps_internal(0, true);
 		return;
 	}
 
+	atomic_set(&meizu_adfr.enabled, 1);
 	min_fps = atomic_read(&meizu_adfr.last_min_fps);
 	if (min_fps == 1)
 		min_fps = 32;
-	if (meizu_adfr_min_fps_valid(min_fps))
-		meizu_adfr_update_min_fps(min_fps);
+	if (!min_fps || !meizu_adfr_min_fps_valid(min_fps))
+		min_fps = 48;
+	meizu_adfr_update_min_fps(min_fps);
 }
 
 void meizu_display_adfr_active(void)
@@ -196,7 +223,7 @@ void meizu_display_adfr_active(void)
 
 void meizu_display_adfr_panel_disable(void)
 {
-	if (!meizu_display_adfr_is_supported())
+	if (!meizu_adfr_hw_supported())
 		return;
 
 	hrtimer_cancel(&meizu_adfr.drop_timer);
@@ -229,14 +256,13 @@ void meizu_display_adfr_after_backlight(struct dsi_panel *panel)
 {
 	u32 backlight;
 
-	if (!meizu_display_adfr_is_supported() ||
+	if (!meizu_adfr_hw_supported() ||
 	    !meizu_adfr_panel_supported(panel))
 		return;
 
-	if (atomic_read(&meizu_adfr.backlight_min_fps)) {
+	if (atomic_xchg(&meizu_adfr.backlight_min_fps, 0) &&
+	    meizu_display_adfr_is_supported())
 		meizu_adfr_send_min_fps_locked(panel, 48);
-		atomic_set(&meizu_adfr.backlight_min_fps, 0);
-	}
 
 	backlight = panel->bl_config.bl_level;
 	atomic_set(&meizu_adfr.backlight_type,
@@ -253,7 +279,7 @@ void meizu_display_adfr_mode_switch(struct dsi_panel *panel)
 	u32 last_refresh_rate;
 	u32 refresh_rate;
 
-	if (!meizu_display_adfr_is_supported() ||
+	if (!meizu_adfr_hw_supported() ||
 	    !meizu_adfr_panel_supported(panel) || !panel->cur_mode)
 		return;
 
@@ -261,9 +287,12 @@ void meizu_display_adfr_mode_switch(struct dsi_panel *panel)
 	last_refresh_rate = atomic_read(&meizu_adfr.last_refresh_rate);
 	if (meizu_adfr_regular_refresh_rate(refresh_rate) &&
 	    last_refresh_rate == 90) {
-		meizu_adfr_send_min_fps_locked(panel, 48);
+		meizu_adfr_send_min_fps_locked(
+			panel, meizu_display_adfr_is_supported() ? 48 : 0);
 	} else if (refresh_rate == 90 &&
 		   meizu_adfr_regular_refresh_rate(last_refresh_rate)) {
+		hrtimer_cancel(&meizu_adfr.drop_timer);
+		atomic_set(&meizu_adfr.timer_active, 0);
 		atomic_set(&meizu_adfr.min_fps, 0);
 	}
 	atomic_set(&meizu_adfr.last_refresh_rate, refresh_rate);
@@ -271,7 +300,8 @@ void meizu_display_adfr_mode_switch(struct dsi_panel *panel)
 
 static void meizu_adfr_drop_work(struct kthread_work *work)
 {
-	if (atomic_read(&meizu_adfr.timer_active) &&
+	if (meizu_display_adfr_is_supported() &&
+	    atomic_read(&meizu_adfr.timer_active) &&
 	    atomic_read(&meizu_adfr.min_fps) == 48)
 		meizu_adfr_update_min_fps(1);
 }
@@ -331,7 +361,7 @@ void meizu_display_adfr_handle_idle(bool enter_idle)
 bool meizu_display_adfr_needs_nolp(const struct dsi_panel *panel)
 {
 	if (!meizu_adfr_panel_supported(panel) ||
-	    !meizu_display_adfr_is_supported())
+	    !meizu_adfr_hw_supported())
 		return true;
 
 	return atomic_read(&meizu_adfr.aod_light_mode) != 2;
@@ -340,7 +370,7 @@ bool meizu_display_adfr_needs_nolp(const struct dsi_panel *panel)
 enum dsi_cmd_set_type meizu_display_adfr_nolp_cmd(const struct dsi_panel *panel)
 {
 	if (!meizu_adfr_panel_supported(panel) ||
-	    !meizu_display_adfr_is_supported() ||
+	    !meizu_adfr_hw_supported() ||
 	    !atomic_read(&meizu_adfr.aod_seamless_transition))
 		return DSI_CMD_SET_NOLP;
 
@@ -444,11 +474,12 @@ static ssize_t adfr_minfps_store(struct kobject *kobj,
 			atomic_set(&meizu_adfr.debug_saved_min_fps,
 				   atomic_read(&meizu_adfr.min_fps));
 		meizu_adfr_status_switch(false);
-		meizu_adfr_update_min_fps(second);
+		meizu_adfr_update_min_fps_internal(second, true);
 	} else if (first == 1 && atomic_xchg(&meizu_adfr.debug_mode, 0)) {
 		meizu_adfr_status_switch(true);
 		second = atomic_read(&meizu_adfr.debug_saved_min_fps);
-		meizu_adfr_update_min_fps(second);
+		if (second)
+			meizu_adfr_update_min_fps(second);
 	}
 
 	return count;
@@ -650,6 +681,7 @@ static void meizu_display_adfr_release(void *data)
 	meizu_adfr.dynamic_te_irq_registered = false;
 	meizu_adfr.dynamic_te_irq_enabled = false;
 	meizu_adfr.initialized = false;
+	atomic_set(&meizu_adfr.enabled, 0);
 	atomic_set(&meizu_adfr.supported, 0);
 	mutex_unlock(&meizu_adfr_lifecycle_lock);
 }
@@ -688,6 +720,7 @@ int meizu_display_adfr_init(struct dsi_display *display)
 	meizu_adfr.dynamic_te_irq_registered = false;
 	meizu_adfr.dynamic_te_irq_enabled = false;
 	atomic_set(&meizu_adfr.supported, 1);
+	atomic_set(&meizu_adfr.enabled, 1);
 	atomic_set(&meizu_adfr.last_refresh_rate, 120);
 	atomic_set(&meizu_adfr.backlight_type, 3);
 	atomic_set(&meizu_adfr.dynamic_te_read_rate, 120);
@@ -764,6 +797,7 @@ fail_worker:
 	meizu_adfr.worker_task = NULL;
 fail:
 	meizu_adfr.display = NULL;
+	atomic_set(&meizu_adfr.enabled, 0);
 	atomic_set(&meizu_adfr.supported, 0);
 	mutex_unlock(&meizu_adfr_lifecycle_lock);
 	return rc;
